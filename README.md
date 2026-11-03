@@ -1,8 +1,8 @@
 # @nomac/agent-device
 
-[NoMac](https://nomac.app)'s cloud iPhone and iPad Simulators as an [agent-device](https://agent-device.dev) provider. Connect once with `agent-device connect nomac`, and `install`, `open`, `snapshot`, `click`, `fill`, `screenshot` and the other device commands run on an iOS Simulator on a NoMac Mac, from any machine: Linux, Windows, CI or a cloud agent. Phones are billed per minute from prepaid NoMac credit.
+[NoMac](https://nomac.app)'s cloud iPhone and iPad Simulators as an [agent-device](https://agent-device.dev) provider. Connect once with `agent-device connect nomac`, and `install`, `open`, `snapshot`, `click`, `fill`, `screenshot` and the other device commands run on an iOS Simulator on a NoMac Mac, from any machine: Linux, Windows, CI or a cloud agent. NoMac bills phones per minute from prepaid credit.
 
-The plugin is made and maintained by NoMac. Questions and bugs: [issues](https://github.com/NoMac-app/agent-device-plugin/issues) or support@nomac.app.
+NoMac makes and maintains the plugin. For questions and bugs, open an [issue](https://github.com/NoMac-app/agent-device-plugin/issues) or write to support@nomac.app.
 
 ## Install
 
