@@ -1,0 +1,59 @@
+{
+  "name": "@nomac/agent-device",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "NoMac's cloud iPhone and iPad Simulators as an agent-device provider plugin.",
+  "keywords": [
+    "agent-device",
+    "ios-simulator",
+    "iphone",
+    "nomac",
+    "ai-agents",
+    "mcp"
+  ],
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown --config tsdown.config.ts",
+    "prepack": "pnpm build"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./agent-device": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "devDependencies": {
+    "@agent-device/capture-kit": "workspace:*",
+    "@agent-device/contracts": "workspace:*",
+    "@agent-device/kernel": "workspace:*",
+    "@agent-device/plugins": "workspace:*",
+    "agent-device": "workspace:*"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "import": "./dist/agent-device.mjs"
+      },
+      "./agent-device": {
+        "import": "./dist/agent-device.mjs"
+      }
+    },
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NoMac-app/agent-device-plugin.git"
+  },
+  "homepage": "https://github.com/NoMac-app/agent-device-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/NoMac-app/agent-device-plugin/issues"
+  }
+}

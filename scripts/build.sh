@@ -1,0 +1,40 @@
+#!/bin/sh
+# Builds, tests and packs @nomac/agent-device the way Callstack builds its own provider plugins
+# (@agent-device/revyl, @agent-device/testmu): inside agent-device's repository, at the release named in
+# AGENT_DEVICE_VERSION, where agent-device's internal packages resolve and get bundled into dist.
+#
+#   scripts/build.sh              the tarball lands in this folder: nomac-agent-device-<version>.tgz
+#   WORK=/tmp/x scripts/build.sh  builds in that folder (default: a new temporary one). It must not be inside
+#                                 this repository, whose tsconfig.json would take over agent-device's.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+release=$(tr -d '[:space:]' < "$here/AGENT_DEVICE_VERSION")
+if [ -n "${WORK:-}" ]; then
+  case "$WORK" in /*) work=$WORK ;; *) work=$PWD/$WORK ;; esac
+  case "$work/" in "$here"/*) echo "WORK must be outside $here" >&2; exit 1 ;; esac
+  rm -rf "$work"
+else
+  work=$(mktemp -d "${TMPDIR:-/tmp}/nomac-agent-device-build.XXXXXX")
+fi
+git clone --quiet --depth 1 --branch "v$release" https://github.com/callstack/agent-device.git "$work"
+package="$work/packages/provider-nomac"
+mkdir -p "$package"
+# README and LICENSE too, or pnpm pack falls back to agent-device's own LICENSE and ships no README.
+cp -R "$here/src" "$here/test" "$here/package.json" "$here/tsconfig.json" "$here/tsdown.config.ts" "$here/README.md" "$here/LICENSE" "$package/"
+
+cd "$work"
+# The pnpm agent-device itself pins (package.json packageManager).
+pnpm_version=$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")
+pnpm() { npx --yes "pnpm@$pnpm_version" "$@"; }
+pnpm install --no-frozen-lockfile
+pnpm exec vitest run packages/provider-nomac
+pnpm exec tsc -b packages/provider-nomac
+(cd "$package" && pnpm build)
+# The published agent-device of this release installs the packed plugin into an empty plugin home and
+# connects through it to a stand-in NoMac. agent-device 0.21.36 refuses a provider connection without a
+# named session, which this check does not pass itself.
+AGENT_DEVICE_SESSION=nomac-package-check AGENT_DEVICE_CORE_SPEC="agent-device@$release" \
+  node "$here/scripts/check-provider-plugin.mjs" "$package"
+version=$(node -p "require('$package/package.json').version")
+(cd "$package" && pnpm pack --out "$here/nomac-agent-device-$version.tgz")
+echo "Packed $here/nomac-agent-device-$version.tgz, built against agent-device $release."

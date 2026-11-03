@@ -1,0 +1,19 @@
+name: CI
+# scripts/build.sh on every push: agent-device's release from AGENT_DEVICE_VERSION, the unit tests, the type
+# check, the build, and Callstack's package check against the published agent-device of that release.
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: scripts/build.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: package
+          path: nomac-agent-device-*.tgz
