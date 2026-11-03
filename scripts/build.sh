@@ -23,9 +23,12 @@ mkdir -p "$package"
 cp -R "$here/src" "$here/test" "$here/package.json" "$here/tsconfig.json" "$here/tsdown.config.ts" "$here/README.md" "$here/LICENSE" "$package/"
 
 cd "$work"
-# The pnpm agent-device itself pins (package.json packageManager).
+# The pnpm agent-device itself pins (package.json packageManager), on PATH, so the package check's own pnpm
+# calls use it too.
 pnpm_version=$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")
-pnpm() { npx --yes "pnpm@$pnpm_version" "$@"; }
+npm install --silent --no-audit --no-fund --prefix "$work/.tools" "pnpm@$pnpm_version"
+PATH="$work/.tools/node_modules/.bin:$PATH"
+export PATH
 pnpm install --no-frozen-lockfile
 pnpm exec vitest run packages/provider-nomac
 pnpm exec tsc -b packages/provider-nomac
