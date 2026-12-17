@@ -67,7 +67,7 @@ agent-device disconnect
 
 ## What a NoMac phone supports
 
-Checked on real phones with agent-device 0.22.6:
+With agent-device 0.22.6:
 
 - **Screen and input:** `snapshot` (the phone's accessibility tree), `screenshot` (one pixel per point; `--normalize-status-bar` works), `press` and `click`, `longpress`, `fill`, `focus`, `type`, `scroll`, `back`, `home`.
 - **Apps:** `install`, `reinstall` (removes the old app and its data first), `uninstall`, `open` (an app, with `--launch-args`, or a URL), `close`, `trigger-app-event`, `push <bundle id> <payload>`.
