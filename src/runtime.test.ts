@@ -24,7 +24,6 @@ function runtimeWith(nomac: ReturnType<typeof fakeNomac>, apiKey = 'nmk_test') {
     baseUrl: 'https://nomac.test',
     clientVersion: '0.0.0-test',
     fetch: nomac.fetch,
-    runtimeInstance: 'test',
   }).runtime;
 }
 
@@ -79,7 +78,8 @@ test("a lease the daemon lost track of is released by its label; another provide
   await runtimeWith(nomac).leaseLifecycle.allocate!(lease('lease-d'));
   const restarted = runtimeWith(nomac);
   expect(await restarted.leaseLifecycle.release!(lease('lease-d'))).toMatchObject({
-    nomacPhoneCount: 1,
+    release: 'confirmed',
+    provider: { nomacPhoneCount: 1 },
   });
   expect(
     await restarted.leaseLifecycle.allocate!({ ...lease('lease-e'), leaseProvider: 'limrun' }),
@@ -150,7 +150,6 @@ test('an allocation cancelled while its phone is queued stops the phone, whateve
       if (nomac.seen.filter((r) => r.method === 'GET').length === 2) controller.abort(canceled);
       return answer;
     }) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
     readyPollMs: 1,
   }).runtime;
   // The daemon's own cancellation comes back, not the poll's AbortError.
@@ -179,7 +178,6 @@ test("an allocation aborted before NoMac's start answered finds the phone by its
       }
       return answer;
     }) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
   }).runtime;
   await expect(
     runtime.leaseLifecycle.allocate!(lease('lease-i'), { signal: controller.signal }),
@@ -218,7 +216,6 @@ test('a start NoMac had not recorded yet is looked up once more, and stopped whe
       }
       return await nomac.fetch(input, init);
     }) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
     labelRetryMs: 1,
   }).runtime;
   await expect(
@@ -244,7 +241,6 @@ test('a lost start whose phone never shows up is named as unconfirmed, and one n
       }
       return await nomac.fetch(input, init);
     }) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
     labelRetryMs: 1,
   }).runtime;
   await expect(
@@ -278,7 +274,6 @@ test('a read that fails after the start, or a phone not ready in time, stops the
       (init?.method ?? 'GET') === 'GET' && ++reads > 1
         ? Response.json({ error: { code: 'bad', message: 'No.' } }, { status: 400 })
         : await nomac.fetch(input, init)) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
     readyPollMs: 1,
   }).runtime;
   await expect(failing.leaseLifecycle.allocate!(lease('lease-j'))).rejects.toMatchObject({
@@ -306,7 +301,6 @@ test('a start NoMac refused started nothing, and a phone that cannot be stopped 
             { status: 402 },
           )
         : await nomac.fetch(input, init)) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
   }).runtime;
   await expect(refusing.leaseLifecycle.allocate!(lease('lease-l'))).rejects.toMatchObject({
     details: { nomacCode: 'insufficient_credit', status: 402 },
@@ -323,7 +317,6 @@ test('a start NoMac refused started nothing, and a phone that cannot be stopped 
         ? Response.json({ error: { code: 'internal', message: 'Oops.' } }, { status: 500 })
         : answer;
     }) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
   }).runtime;
   await expect(erroring.leaseLifecycle.allocate!(lease('lease-n'))).rejects.toMatchObject({
     details: { status: 500 },
@@ -337,9 +330,91 @@ test('a start NoMac refused started nothing, and a phone that cannot be stopped 
       init?.method === 'DELETE'
         ? Response.json({ error: { code: 'down', message: 'Down.' } }, { status: 400 })
         : await nomac.fetch(input, init)) as typeof globalThis.fetch,
-    runtimeInstance: 'test',
   }).runtime;
   await expect(
     stuck.leaseLifecycle.allocate!(lease('lease-m'), { deadline: Date.now() }),
   ).rejects.toMatchObject({ details: { nomacPhoneNotStopped: expect.stringMatching(/^ses_/) } });
+});
+
+test('a start is journaled before it is sent, and its phone once NoMac names it', async () => {
+  const nomac = fakeNomac();
+  const runtime = runtimeWith(nomac);
+  const journal: string[] = [];
+  await runtime.leaseLifecycle.allocate!(lease('lease-r'), {
+    rental: {
+      beforeCreate: (key) => journal.push(`before ${key} (${nomac.seen.length} requests)`),
+      rented: (id) => journal.push(`rented ${id}`),
+    },
+  });
+  expect(journal).toEqual([
+    'before agent-device-lease-lease-r (0 requests)',
+    `rented ${[...nomac.phones.keys()][0]}`,
+  ]);
+});
+
+test("a journaled rental is ended by its phone, or found by the lease's label, and a gone phone counts as ended", async () => {
+  const nomac = fakeNomac();
+  await runtimeWith(nomac).leaseLifecycle.allocate!(lease('lease-s'));
+  await runtimeWith(nomac).leaseLifecycle.allocate!(lease('lease-t'));
+  const [first, second] = [...nomac.phones.keys()];
+  const restarted = runtimeWith(nomac);
+  const recorded: string[] = [];
+  expect(
+    await restarted.leaseLifecycle.recoverRental!(
+      lease('lease-s'),
+      { reconciliationKey: 'agent-device-lease-lease-s', instanceId: first },
+      (id) => recorded.push(id),
+    ),
+  ).toBe(true);
+  expect(
+    await restarted.leaseLifecycle.recoverRental!(
+      lease('lease-t'),
+      { reconciliationKey: 'agent-device-lease-lease-t' },
+      (id) => recorded.push(id),
+    ),
+  ).toBe(true);
+  expect(recorded).toEqual([second]);
+  expect(liveStates(nomac)).toEqual([]);
+  expect(
+    await restarted.leaseLifecycle.recoverRental!(
+      lease('lease-u'),
+      { instanceId: 'ses_99999999999999999999999999999999' },
+      () => {},
+    ),
+  ).toBe(true);
+});
+
+test('a release NoMac did not confirm is reported unknown and kept, so a retry stops the phone', async () => {
+  const nomac = fakeNomac();
+  let failDelete = true;
+  const runtime = createNomacRuntime({
+    apiKey: 'nmk_test',
+    baseUrl: 'https://nomac.test',
+    clientVersion: '0.0.0-test',
+    fetch: (async (input, init) =>
+      init?.method === 'DELETE' && failDelete
+        ? Response.json({ error: { code: 'down', message: 'Down.' } }, { status: 400 })
+        : await nomac.fetch(input, init)) as typeof globalThis.fetch,
+  }).runtime;
+  await runtime.leaseLifecycle.allocate!(lease('lease-v'));
+  expect(await runtime.leaseLifecycle.release!(lease('lease-v'))).toMatchObject({
+    release: 'unknown',
+    error: { code: 'INVALID_ARGS' },
+  });
+  expect(liveStates(nomac).length).toBe(1);
+  failDelete = false;
+  expect(await runtime.leaseLifecycle.release!(lease('lease-v'))).toMatchObject({
+    release: 'confirmed',
+    provider: { nomacPhoneId: [...nomac.phones.keys()][0] },
+  });
+  expect(liveStates(nomac)).toEqual([]);
+});
+
+test('the rental principal is one per account and address, and never carries the key', () => {
+  const principal = (apiKey: string, baseUrl?: string) =>
+    createNomacRuntime({ apiKey, baseUrl, clientVersion: '0' }).runtime.rentalRecoveryPrincipal;
+  expect(principal('nmk_secret')).toBe(principal('nmk_secret', 'https://nomac.app/'));
+  expect(principal('nmk_secret')).not.toBe(principal('nmk_other'));
+  expect(principal('nmk_secret')).not.toBe(principal('nmk_secret', 'https://staging.nomac.test'));
+  expect(principal('nmk_secret')).not.toContain('nmk_secret');
 });

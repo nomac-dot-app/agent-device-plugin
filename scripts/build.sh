@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds, tests and packs @nomac/agent-device the way Callstack builds its own provider plugins
-# (@agent-device/revyl, @agent-device/testmu): inside agent-device's repository, at the release named in
+# (@agent-device/revyl): inside agent-device's repository, at the release named in
 # AGENT_DEVICE_VERSION, where agent-device's internal packages resolve and get bundled into dist.
 #
 #   scripts/build.sh              the tarball lands in this folder: nomac-agent-device-<version>.tgz
@@ -32,12 +32,12 @@ export PATH
 pnpm install --no-frozen-lockfile
 pnpm exec vitest run packages/provider-nomac
 pnpm exec tsc -b packages/provider-nomac
+pnpm exec oxlint packages/provider-nomac --deny-warnings
 (cd "$package" && pnpm build)
 # The published agent-device of this release installs the packed plugin into an empty plugin home and
-# connects through it to a stand-in NoMac. agent-device 0.21.36 refuses a provider connection without a
-# named session, which this check does not pass itself.
-AGENT_DEVICE_SESSION=nomac-package-check AGENT_DEVICE_CORE_SPEC="agent-device@$release" \
-  node "$here/scripts/check-provider-plugin.mjs" "$package"
+# connects through it to a stand-in NoMac (scripts/check-provider-plugin.mjs is Callstack's, from that
+# release).
+AGENT_DEVICE_CORE_SPEC="agent-device@$release" node "$here/scripts/check-provider-plugin.mjs" "$package"
 version=$(node -p "require('$package/package.json').version")
 (cd "$package" && pnpm pack --out "$here/nomac-agent-device-$version.tgz")
 echo "Packed $here/nomac-agent-device-$version.tgz, built against agent-device $release."

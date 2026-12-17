@@ -6,8 +6,9 @@ import { AppError } from '@agent-device/kernel/errors';
 export const NOMAC_PROVIDER = 'nomac';
 
 /**
- * NoMac picks the phone with `--device` (`iphone`, the default, `ipad` or `iphone-pro-max`, or the
- * model's name). Every model runs iOS 27, so `--provider-os-version` takes 27 or a 27.x version.
+ * NoMac picks the phone with `--device` (`iphone`, the default, `ipad`, `iphone-pro-max` or
+ * `iphone-duo`, or the model's name). Every model runs iOS 27, so `--provider-os-version` takes 27
+ * or a 27.x version.
  * Every other cloud profile field is refused rather than silently dropped.
  */
 export const NOMAC_PROFILE_FIELDS: ProviderProfileFieldDeclaration = {
@@ -40,13 +41,29 @@ export const NOMAC_PROFILE_FIELDS: ProviderProfileFieldDeclaration = {
 };
 
 /** NoMac's names for its phones, each one Simulator model on iOS 27. */
-export type NomacPhoneDevice = 'iphone' | 'ipad' | 'iphone-pro-max';
+export type NomacPhoneDevice = 'iphone' | 'ipad' | 'iphone-pro-max' | 'iphone-duo';
 
 const DEVICE_NAMES: Record<NomacPhoneDevice, { model: string; osVersion: string }> = {
   iphone: { model: 'iPhone 17 Pro', osVersion: '27' },
   ipad: { model: 'iPad Pro 11-inch (M5)', osVersion: '27' },
   'iphone-pro-max': { model: 'iPhone 17 Pro Max', osVersion: '27' },
+  // Apple's foldable Simulator: it boots closed, and `fold` opens it.
+  'iphone-duo': { model: 'iPhone Duo', osVersion: '27' },
 };
+
+export const NOMAC_PHONE_DEVICES = Object.keys(DEVICE_NAMES) as readonly NomacPhoneDevice[];
+
+/** NoMac's name for a phone it reports (its `device` field), or undefined for one this plugin does not know. */
+export function readNomacPhoneDevice(value: unknown): NomacPhoneDevice | undefined {
+  return typeof value === 'string' && Object.hasOwn(DEVICE_NAMES, value)
+    ? (value as NomacPhoneDevice)
+    : undefined;
+}
+
+/** Whether a device this plugin built is the foldable iPhone Duo. */
+export function isFoldableNomacDevice(device: Pick<DeviceInfo, 'model'>): boolean {
+  return device.model === DEVICE_NAMES['iphone-duo'].model;
+}
 
 /** The Simulator model behind one of NoMac's phone names. */
 export function nomacPhoneModel(phone: NomacPhoneDevice): string {
@@ -68,7 +85,7 @@ export function nomacPhoneDevice(
   if (!phone) {
     throw new AppError(
       'INVALID_ARGS',
-      `NoMac has no "${name}"; use --device iphone (iPhone 17 Pro), ipad (iPad Pro 11-inch (M5)) or iphone-pro-max (iPhone 17 Pro Max).`,
+      `NoMac has no "${name}"; use --device iphone (iPhone 17 Pro), ipad (iPad Pro 11-inch (M5)), iphone-pro-max (iPhone 17 Pro Max) or iphone-duo (iPhone Duo).`,
     );
   }
   if (version.split('.')[0] !== '27') {

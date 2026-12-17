@@ -1,7 +1,7 @@
 import type { CliFlags } from '@agent-device/contracts/command';
 import { rejectRefusedProviderProfileFields } from '@agent-device/contracts/provider-profile-fields';
 import type { ProviderConnectionVerification } from '@agent-device/contracts/remote';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, PROVIDER_CREDENTIAL_REASONS } from '@agent-device/kernel/errors';
 import { NomacClient } from './client.ts';
 import {
   NOMAC_PROFILE_FIELDS,
@@ -10,8 +10,9 @@ import {
   nomacPhoneModel,
 } from './device.ts';
 
-export const NOMAC_CREDENTIAL_VARIABLE = 'NOMAC_API_KEY';
-export const NOMAC_BASE_URL_VARIABLE = 'NOMAC_API_URL';
+import { NOMAC_BASE_URL_VARIABLE, NOMAC_CREDENTIAL_VARIABLE } from './variables.ts';
+
+export { NOMAC_BASE_URL_VARIABLE, NOMAC_CREDENTIAL_VARIABLE };
 
 export function requireNomacApiKey(
   env: Readonly<Record<string, string | undefined>>,
@@ -23,7 +24,9 @@ export function requireNomacApiKey(
       'INVALID_ARGS',
       `${command} needs ${NOMAC_CREDENTIAL_VARIABLE}, a NoMac account's API key.`,
       {
+        reason: PROVIDER_CREDENTIAL_REASONS.missing.reason,
         hint: 'Create an API key at https://nomac.app/dash/keys',
+        variables: [NOMAC_CREDENTIAL_VARIABLE],
       },
     );
   }

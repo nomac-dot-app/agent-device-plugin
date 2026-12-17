@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, CLOUD_ATTACHMENT_REASONS } from '@agent-device/kernel/errors';
+import { NOMAC_DEFAULT_BASE_URL } from './variables.ts';
 
 /** NoMac's REST API for NoMac Simulator phones (https://nomac.app/docs/simulator). */
-const NOMAC_DEFAULT_BASE_URL = 'https://nomac.app';
+export { NOMAC_DEFAULT_BASE_URL };
 const SESSIONS = '/api/v1/simulator/sessions';
 // NoMac or the phone busy for a moment. A 429 was not taken, so any request may be sent again.
 const PASSING = new Set([429, 502, 503, 504]);
@@ -21,15 +22,22 @@ const DEFAULT_BUDGETS: NomacBudgets = {
   unpackMs: 10 * 60_000,
 };
 
+/**
+ * A phone another owner booked: its own token (`nmp_...`), good until `endsAt` (epoch ms). The
+ * token reaches that phone's tools, calls and files only; NoMac refuses it anything else.
+ */
+export type NomacPhoneToken = Readonly<{ token: string; endsAt: number }>;
+
 export type NomacClientOptions = Readonly<{
-  /** Without one, every request refuses with UNAUTHORIZED (the daemon still starts). */
+  /** Without a key or a phone token, every request refuses with UNAUTHORIZED (the daemon still starts). */
   apiKey?: string;
+  /** Used instead of the key: an attached phone's token. */
+  phoneToken?: NomacPhoneToken;
   baseUrl?: string;
   clientVersion: string;
   fetch?: typeof fetch;
   budgets?: Partial<NomacBudgets>;
 }>;
-
 export type NomacPhone = {
   id: string;
   state: 'queued' | 'provisioning' | 'ready' | 'stopping' | 'stopped' | 'failed';
@@ -59,10 +67,17 @@ export class NomacClient {
   private readonly userAgent: string;
   private readonly send: typeof fetch;
   private readonly budgets: NomacBudgets;
+  /** Set for an attached phone: the moment its token ends, after which nothing is sent. */
+  private readonly endsAt: number | undefined;
 
   constructor(options: NomacClientOptions) {
     this.budgets = { ...DEFAULT_BUDGETS, ...options.budgets };
-    this.auth = options.apiKey ? `Bearer ${options.apiKey}` : '';
+    this.endsAt = options.phoneToken?.endsAt;
+    this.auth = options.phoneToken
+      ? `Bearer ${options.phoneToken.token}`
+      : options.apiKey
+        ? `Bearer ${options.apiKey}`
+        : '';
     this.base = (options.baseUrl ?? NOMAC_DEFAULT_BASE_URL).replace(/\/+$/, '');
     // agent-device-cli/<version>, as every provider attributes agent-device's traffic.
     this.userAgent = `agent-device-cli/${options.clientVersion}`;
@@ -78,6 +93,7 @@ export class NomacClient {
     path: string,
     options: RequestOptions = {},
   ): Promise<T> {
+    this.assertTokenCurrent();
     if (!this.auth) {
       throw new AppError(
         'UNAUTHORIZED',
@@ -90,6 +106,7 @@ export class NomacClient {
     const repeatable = method === 'GET' || method === 'DELETE' || Boolean(options.idempotencyKey);
     for (let attempt = 1; ; attempt++) {
       options.signal?.throwIfAborted();
+      if (attempt > 1) this.assertTokenCurrent();
       const more = attempt < 4;
       const outcome = await this.attempt<T>(method, path, options, {
         network: repeatable && more,
@@ -116,6 +133,8 @@ export class NomacClient {
         method,
         headers: this.headers(options),
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        // The credential goes to NoMac and nowhere else: a redirect is refused, not followed.
+        redirect: 'manual',
         signal: anySignal(options.signal, AbortSignal.timeout(options.timeoutMs ?? 90_000)),
       });
     } catch (error) {
@@ -128,11 +147,45 @@ export class NomacClient {
         error,
       );
     }
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel().catch(() => {});
+      throw new AppError(
+        'COMMAND_FAILED',
+        'NoMac answered with a redirect, which this plugin does not follow with a credential.',
+        { status: response.status },
+      );
+    }
     const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (response.ok) return { value: payload as T };
     if (PASSING.has(response.status) && (retry.network || (retry.busy && response.status === 429)))
       return { retryAfterMs: retryAfter(response) };
-    throw nomacError(response.status, payload);
+    throw this.endsAt === undefined
+      ? nomacError(response.status, payload)
+      : attachedPhoneError(response.status, payload);
+  }
+
+  /** Whether this client drives a phone another owner booked, by that phone's token. */
+  get attached(): boolean {
+    return this.endsAt !== undefined;
+  }
+
+  /** An attached phone's token is not sent past its end: the booking is over by then. */
+  private assertTokenCurrent(): void {
+    if (this.endsAt !== undefined && Date.now() >= this.endsAt) {
+      throw new AppError('COMMAND_FAILED', "The NoMac phone's token expired.", {
+        reason: CLOUD_ATTACHMENT_REASONS.tokenRejected.reason,
+        hint: 'Run agent-device connect again to renew it, or disconnect to end the session.',
+      });
+    }
+  }
+
+  /** Starting, stopping and listing phones need the account's key; a phone token never does them. */
+  private assertAccount(what: string): void {
+    if (this.attached) {
+      throw new AppError('UNSUPPORTED_OPERATION', `An attached NoMac phone cannot ${what}.`, {
+        hint: 'The service that booked the phone starts and stops it.',
+      });
+    }
   }
 
   private headers(options: RequestOptions): Record<string, string> {
@@ -149,6 +202,7 @@ export class NomacClient {
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<NomacPhone> {
+    this.assertAccount('start a phone');
     return (
       await this.request<{ session: NomacPhone }>('POST', SESSIONS, {
         body,
@@ -167,6 +221,7 @@ export class NomacClient {
   }
 
   async stopPhone(id: string, signal?: AbortSignal): Promise<NomacPhone> {
+    this.assertAccount('stop a phone');
     return (
       await this.request<{ session: NomacPhone }>(
         'DELETE',
@@ -178,6 +233,7 @@ export class NomacClient {
 
   /** The phones with a label: a lease's own, to find after the daemon lost track of it. */
   async phonesWithLabel(label: string, signal?: AbortSignal): Promise<NomacPhone[]> {
+    this.assertAccount('list phones');
     return (
       await this.request<{ sessions: NomacPhone[] }>(
         'GET',
@@ -368,15 +424,41 @@ export class NomacClient {
   }
 }
 
+/**
+ * An attached phone's refusal: a token NoMac no longer takes is the booking's to renew, and a phone
+ * that is gone ended the session. Nothing here names the token.
+ */
+function attachedPhoneError(status: number, payload: Record<string, unknown>): AppError {
+  const error = (payload.error ?? {}) as { code?: string; message?: string };
+  const details = { nomacCode: error.code, status };
+  if (status === 401) {
+    return new AppError('COMMAND_FAILED', error.message ?? "NoMac refused the phone's token.", {
+      ...details,
+      reason: CLOUD_ATTACHMENT_REASONS.tokenRejected.reason,
+      hint: 'Run agent-device connect again to renew it, or disconnect to end the session.',
+    });
+  }
+  if (error.code === 'session_not_found' || error.code === 'session_not_ready') {
+    return new AppError('COMMAND_FAILED', error.message ?? 'The NoMac phone has ended.', {
+      ...details,
+      reason: CLOUD_ATTACHMENT_REASONS.sessionEnded.reason,
+      hint: 'Run agent-device disconnect, then connect again for a new phone.',
+    });
+  }
+  return nomacError(status, payload, false);
+}
+
 /** NoMac's refusal in agent-device's terms, NoMac's own code and words kept. */
-function nomacError(status: number, payload: Record<string, unknown>): AppError {
+function nomacError(status: number, payload: Record<string, unknown>, account = true): AppError {
   const error = (payload.error ?? {}) as { code?: string; message?: string };
   const message = error.message ?? `NoMac answered ${status}.`;
   const details = { nomacCode: error.code, status };
   if (status === 401 || status === 403) {
     return new AppError('UNAUTHORIZED', message, {
       ...details,
-      hint: 'Set NOMAC_API_KEY to an API key from https://nomac.app/dash/keys',
+      ...(account
+        ? { hint: 'Set NOMAC_API_KEY to an API key from https://nomac.app/dash/keys' }
+        : {}),
     });
   }
   if (status === 402)

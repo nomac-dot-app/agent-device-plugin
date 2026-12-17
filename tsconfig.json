@@ -9,14 +9,29 @@
     "tsBuildInfoFile": "./dist-types/index.tsbuildinfo",
     "rootDir": ".",
     "paths": {
-      "agent-device/plugins": ["./node_modules/agent-device/src/sdk/plugins.ts"]
+      "agent-device/plugins": [
+        "./node_modules/agent-device/src/sdk/plugins.ts"
+      ]
     }
   },
-  "include": ["src"],
+  "include": [
+    "src"
+  ],
   "references": [
-    { "path": "../capture-kit" },
-    { "path": "../contracts" },
-    { "path": "../kernel" },
-    { "path": "../plugins" }
+    {
+      "path": "../build-config"
+    },
+    {
+      "path": "../capture-kit"
+    },
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../kernel"
+    },
+    {
+      "path": "../plugins"
+    }
   ]
 }

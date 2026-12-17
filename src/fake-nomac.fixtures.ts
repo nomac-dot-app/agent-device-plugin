@@ -10,8 +10,11 @@ export type SeenRequest = {
   auth?: string | null;
 };
 
-/** A valid 1x1 PNG (each chunk with its CRC), so the screenshot path needs no JPEG decoder. */
-export function tinyPng(): Buffer {
+/**
+ * A valid blank PNG (each chunk with its CRC), 1x1 unless sized, so the screenshot path needs no JPEG
+ * decoder. NoMac sizes its screenshots to the screen's points, which a sized one stands for.
+ */
+export function tinyPng(width = 1, height = 1): Buffer {
   const chunk = (type: string, data: Buffer) => {
     const head = Buffer.alloc(8);
     head.writeUInt32BE(data.length, 0);
@@ -20,11 +23,15 @@ export function tinyPng(): Buffer {
     crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
     return Buffer.concat([head, data, crc]);
   };
-  const ihdr = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(Buffer.from([0, 0, 0, 0, 0]))),
+    // Each row: filter byte 0, then transparent RGBA pixels.
+    chunk('IDAT', deflateSync(Buffer.alloc(height * (1 + width * 4)))),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
@@ -117,6 +124,10 @@ export function fakeNomac(
       string,
       (args: any) => { text: string; isError?: boolean; image?: string }
     >;
+    /** Every phone token is answered 401 token_expired, as NoMac answers an expired one. */
+    rejectToken?: boolean;
+    /** The screen in points, the size of the screenshots: the sign-in tree's 402 x 874 unless set. */
+    screen?: { width: number; height: number };
   } = {},
 ) {
   const seen: SeenRequest[] = [];
@@ -162,22 +173,25 @@ export function fakeNomac(
         id,
         state: phone.state,
         label: phone.label,
+        device: phone.device ?? 'iphone',
         failure_code: phone.failure_code ?? null,
       },
     });
   };
-  const toolAnswer = (tool: string, body: Record<string, unknown>) => {
+  const toolAnswer = (tool: string, body: Record<string, unknown>, origin: string) => {
     const custom = options.toolAnswers?.[tool];
     if (custom) {
       const out = custom(body);
       return answer(out.text, out.isError, out.image);
     }
     if (tool === 'ui_look' && body.full)
-      return answer(
-        'Demo · Sign In\nfull tree: https://nomac.test/api/v1/simulator/files/tree-token',
-      );
+      return answer(`Demo · Sign In\nfull tree: ${origin}/api/v1/simulator/files/tree-token`);
     if (tool === 'ui_look' && body.screenshot)
-      return answer('Demo · Sign In', false, tinyPng().toString('base64'));
+      return answer(
+        'Demo · Sign In',
+        false,
+        tinyPng(options.screen?.width ?? 402, options.screen?.height ?? 874).toString('base64'),
+      );
     if (tool === 'app_control' && body.action === 'install')
       return answer('Installed Demo (dev.simtap.demo).');
     return answer(`${tool} done`);
@@ -189,6 +203,7 @@ export function fakeNomac(
     id: string,
     phone: FakePhone,
     body: Record<string, unknown>,
+    origin: string,
   ) => {
     if (rest === '' && method === 'GET') return readPhone(id, phone);
     if (rest === '' && method === 'DELETE') {
@@ -204,7 +219,7 @@ export function fakeNomac(
         app: '/Volumes/nmw-x/src/agent-device-app/Demo.app',
       });
     const tool = /^\/tools\/([a-z_]+)$/.exec(rest)?.[1];
-    if (tool) return toolAnswer(tool, body);
+    if (tool) return toolAnswer(tool, body, origin);
     return notFound('not_found', `No route ${method} /api/v1/simulator/sessions/${id}${rest}`);
   };
   const fakeFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
@@ -222,12 +237,59 @@ export function fakeNomac(
     if (url.host === 'storage.test') return new Response(null, { status: 200 });
     if (url.pathname.startsWith('/api/v1/simulator/files/'))
       return new Response(JSON.stringify(options.tree === undefined ? SIGN_IN_TREE : options.tree));
+    const auth = headers.get('authorization') ?? '';
+    // A phone token reaches its own phone's tools, calls and sync, and reads that phone; nothing else.
+    if (auth.startsWith('Bearer nmp_')) {
+      const token = auth.slice('Bearer '.length);
+      if (options.rejectToken)
+        return json(
+          {
+            error: {
+              code: 'token_expired',
+              message: "This phone's token has expired; ask for a new one.",
+            },
+          },
+          401,
+        );
+      const named = tokenPhoneOf(token);
+      const path =
+        /^\/api\/v1\/simulator\/sessions\/(ses_[A-Za-z0-9_-]+)(\/(?:tools|calls|sync)(?:\/.*)?)?$/.exec(
+          url.pathname,
+        );
+      if (!path || path[1] !== named || (!path[2] && method !== 'GET'))
+        return json(
+          {
+            error: {
+              code: 'token_scope',
+              message: "This token reaches one phone's tools, files, state and view only.",
+            },
+          },
+          403,
+        );
+    }
     if (url.pathname === '/api/v1/simulator/sessions')
       return method === 'POST' ? startPhone(body) : listPhones(url.searchParams.get('label'));
     const m = /^\/api\/v1\/simulator\/sessions\/(ses_\d+)(\/.*)?$/.exec(url.pathname);
     const phone = m ? phones.get(m[1]!) : undefined;
     if (!m || !phone) return notFound('session_not_found', 'No phone with that id.');
-    return phoneRoute(method, m[2] ?? '', m[1]!, phone, body ?? {});
+    return phoneRoute(method, m[2] ?? '', m[1]!, phone, body ?? {}, url.origin);
   }) as typeof globalThis.fetch;
   return { fetch: fakeFetch, seen, phones };
+}
+
+/** A NoMac phone token for one phone, shaped as NoMac mints them (its signature is not checked here). */
+export function phoneToken(phoneId: string, expiresAt = Date.now() + 3_600_000): string {
+  const payload = Buffer.from(
+    JSON.stringify({ o: 'org_test', s: phoneId, e: Math.floor(expiresAt / 1000), i: Date.now() }),
+  ).toString('base64url');
+  return `nmp_${payload}.${'s'.repeat(43)}`;
+}
+
+function tokenPhoneOf(token: string): string | undefined {
+  try {
+    const payload = token.slice(4).split('.')[0]!;
+    return (JSON.parse(Buffer.from(payload, 'base64url').toString()) as { s?: string }).s;
+  } catch {
+    return undefined;
+  }
 }

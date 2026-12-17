@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, scryptSync } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,38 +14,50 @@ import type {
   ProviderDeviceInstallResult,
   ProviderDeviceRuntime,
   ProviderExpiredLeaseRecovery,
+  ProviderRentalIdentity,
 } from '@agent-device/contracts/device';
 import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
-import { providerRuntimeOwner } from '@agent-device/contracts/platform-runtime';
+import {
+  providerRuntimeInstance,
+  providerRuntimeOwner,
+} from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
   PlatformRuntimeProviderModule,
 } from '@agent-device/contracts/platform-runtime-operations';
 import { rejectRefusedProviderProfileFields } from '@agent-device/contracts/provider-profile-fields';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
-import { NomacClient, type NomacPhone } from './client.ts';
+import { AppError, CLOUD_ATTACHMENT_REASONS } from '@agent-device/kernel/errors';
+import { type NomacAttachedPhone, nomacAssignment } from './attachment.ts';
+import { NOMAC_DEFAULT_BASE_URL, NomacClient, type NomacPhone } from './client.ts';
 import {
   buildNomacDevice,
   isNomacLeaseBackend,
   NOMAC_PROFILE_FIELDS,
   NOMAC_PROVIDER,
+  type NomacPhoneDevice,
   nomacPhoneDevice,
   parseNomacDeviceId,
+  readNomacPhoneDevice,
 } from './device.ts';
 import { createNomacIosInteractor } from './interactor.ts';
+import { NomacPhoneState } from './phone-state.ts';
 
 export type NomacRuntimeOptions = Readonly<{
   /** The NoMac account's API key (nmk_...); a lease refuses without one. */
   apiKey?: string;
   /** https://nomac.app unless set (tests, a staging host). */
   baseUrl?: string;
+  /**
+   * A phone another owner booked: the runtime drives it with its token and never starts or stops a
+   * phone. Its address is always https://nomac.app.
+   */
+  attached?: NomacAttachment;
   clientVersion: string;
   /** The phone's limits; NoMac's own defaults (2 hours, 10 idle minutes, $5) when left out. */
   maxDurationSeconds?: number;
   idleTimeoutSeconds?: number;
   spendCapMicrounits?: string;
-  runtimeInstance?: string;
   fetch?: typeof fetch;
   /** How often a phone that is not ready yet is read again (1 s). */
   readyPollMs?: number;
@@ -55,11 +67,32 @@ export type NomacRuntimeOptions = Readonly<{
   env?: Readonly<Record<string, string | undefined>>;
 }>;
 
-type NomacSession = Readonly<{ lease: DeviceLease; phoneId: string; device: DeviceInfo }>;
+export type NomacAttachment = Readonly<{
+  phone: NomacAttachedPhone;
+  /** Epoch ms: the booking's end, after which nothing is sent with the token. */
+  endsAt: number;
+}>;
+
+type NomacSession = Readonly<{
+  lease: DeviceLease;
+  phoneId: string;
+  phone: NomacPhoneDevice;
+  device: DeviceInfo;
+  state: NomacPhoneState;
+}>;
+
+/** What the platform runtime needs to reach one phone outside the interactor. */
+export type NomacPhoneHandle = Readonly<{
+  client: NomacClient;
+  phoneId: string;
+  phone: NomacPhoneDevice;
+  state: NomacPhoneState;
+}>;
 
 export type NomacRuntime = ProviderDeviceRuntime & {
   recoverExpiredLease: ProviderExpiredLeaseRecovery;
   hasLiveSession(device: DeviceInfo): boolean;
+  phoneFor(device: DeviceInfo): NomacPhoneHandle | undefined;
 };
 
 export type NomacRuntimeRegistration = Readonly<{
@@ -72,10 +105,11 @@ const READY_WAIT_MS = 6 * 60_000;
 const READY_POLL_MS = 1_000;
 const LABEL_RETRY_MS = 2_000;
 const LIVE_STATES = new Set(['queued', 'provisioning', 'ready']);
+const ENDED_STATES = new Set(['failed', 'stopped', 'stopping']);
 
 export function createNomacRuntime(options: NomacRuntimeOptions): NomacRuntimeRegistration {
   const runtime = new NomacRuntimeImplementation(options);
-  const owner = providerRuntimeOwner(NOMAC_PROVIDER, resolveNomacRuntimeInstance(options));
+  const owner = providerRuntimeOwner(NOMAC_PROVIDER, runtime.rentalRecoveryPrincipal);
   if (owner.kind !== 'provider-runtime') throw new TypeError('Invalid NoMac runtime owner');
   return Object.freeze({
     runtime,
@@ -89,6 +123,7 @@ export function createNomacRuntime(options: NomacRuntimeOptions): NomacRuntimeRe
           ownsDevice: (device) => runtime.ownsDevice(device),
           hasLiveSession: (device) => runtime.hasLiveSession(device),
           getInteractor: (device, runner) => runtime.getInteractor(device, runner),
+          phoneFor: (device) => runtime.phoneFor(device),
           installApp: async (device, appPath, appHint, signal) =>
             await runtime.installInstallablePath(
               device,
@@ -104,32 +139,41 @@ export function createNomacRuntime(options: NomacRuntimeOptions): NomacRuntimeRe
 
 class NomacRuntimeImplementation implements NomacRuntime {
   readonly provider = NOMAC_PROVIDER;
+  /** A digest of the account and NoMac's address, or of the attached phone: never the key itself. */
+  readonly rentalRecoveryPrincipal: string;
   private readonly options: NomacRuntimeOptions;
   /** NoMac's client: a daemon without a key still starts, and only its requests (a lease's) refuse. */
   private readonly client: NomacClient;
   private readonly sessions = new Map<string, NomacSession>();
   private readonly readyPollMs: number;
   private readonly labelRetryMs: number;
+  private readonly attached: NomacAttachment | undefined;
 
   readonly leaseLifecycle: LeaseLifecycleProvider = {
-    allocate: async (lease, context) => await this.allocate(lease, context),
-    release: async (lease) => await this.release(lease),
+    allocate: async (lease, context) =>
+      this.attached
+        ? await this.attach(lease, this.attached, context)
+        : await this.allocate(lease, context),
+    recoverRental: async (lease, identity, recordInstance) =>
+      await this.recoverRental(lease, identity, recordInstance),
+    release: async (lease) => {
+      if (lease.leaseProvider !== this.provider) return undefined;
+      try {
+        return { release: 'confirmed', provider: await this.release(lease) };
+      } catch (error) {
+        return { release: 'unknown', error };
+      }
+    },
   };
 
   readonly recoverExpiredLease: ProviderExpiredLeaseRecovery = async (lease) => {
-    if (lease.leaseProvider !== this.provider || !isNomacLeaseBackend(lease.backend)) {
-      throw new AppError('UNSUPPORTED_OPERATION', 'NoMac cannot recover this expired lease.', {
-        leaseId: lease.leaseId,
-        leaseProvider: lease.leaseProvider,
-        leaseBackend: lease.backend,
-      });
-    }
+    requireNomacLease(lease, 'recover');
     await this.release(lease);
   };
 
   readonly deviceInventoryProvider: DeviceInventoryProvider = async (request) => {
     if (request.leaseProvider !== this.provider || !request.leaseId) return null;
-    const session = this.sessions.get(request.leaseId);
+    const session = this.liveSession(request.leaseId);
     if (!session) return null;
     if (request.platform && request.platform !== 'ios' && request.platform !== 'apple') return [];
     return [session.device];
@@ -137,9 +181,28 @@ class NomacRuntimeImplementation implements NomacRuntime {
 
   constructor(options: NomacRuntimeOptions) {
     this.options = options;
-    this.client = new NomacClient(options);
+    this.attached = options.attached;
     this.readyPollMs = options.readyPollMs ?? READY_POLL_MS;
     this.labelRetryMs = options.labelRetryMs ?? LABEL_RETRY_MS;
+    if (options.attached) {
+      const { phone, endsAt } = options.attached;
+      this.client = new NomacClient({
+        phoneToken: { token: phone.token, endsAt },
+        baseUrl: phone.apiUrl,
+        clientVersion: options.clientVersion,
+        fetch: options.fetch,
+      });
+      this.rentalRecoveryPrincipal = providerRuntimeInstance(NOMAC_PROVIDER, [
+        ['attachedPhone', nomacAssignment(phone)],
+      ]);
+      return;
+    }
+    this.client = new NomacClient(options);
+    this.rentalRecoveryPrincipal = providerRuntimeInstance(NOMAC_PROVIDER, [
+      // The address the client calls: https://nomac.app/ and https://nomac.app are one account.
+      ['apiUrl', (options.baseUrl ?? NOMAC_DEFAULT_BASE_URL).replace(/\/+$/, '')],
+      ['apiKey', options.apiKey],
+    ]);
   }
 
   ownsDevice(device: DeviceInfo): boolean {
@@ -150,10 +213,27 @@ class NomacRuntimeImplementation implements NomacRuntime {
     return this.sessionFor(device) !== undefined;
   }
 
-  getInteractor(device: DeviceInfo, _runner?: RunnerContext): Interactor | undefined {
+  getInteractor(device: DeviceInfo, runner?: RunnerContext): Interactor | undefined {
     const session = this.sessionFor(device);
     return session
-      ? createNomacIosInteractor({ client: this.client, phoneId: session.phoneId })
+      ? createNomacIosInteractor({
+          client: this.client,
+          phoneId: session.phoneId,
+          state: session.state,
+          ...(runner?.signal ? { signal: runner.signal } : {}),
+        })
+      : undefined;
+  }
+
+  phoneFor(device: DeviceInfo): NomacPhoneHandle | undefined {
+    const session = this.sessionFor(device);
+    return session
+      ? {
+          client: this.client,
+          phoneId: session.phoneId,
+          phone: session.phone,
+          state: session.state,
+        }
       : undefined;
   }
 
@@ -211,9 +291,10 @@ class NomacRuntimeImplementation implements NomacRuntime {
           `NoMac's phone could not install the app: ${installed.text.split('\n')[0]}`,
         );
       }
-      // "Installed Demo (dev.simtap.demo)."
+      // "Installed Demo (dev.simtap.demo) on iPhone 17 Pro (iOS 27.0)."
       const named = /Installed (.+?) \(([A-Za-z0-9.-]+)\)/.exec(installed.text);
       const bundleId = named?.[2] ?? options?.appIdentifierHint;
+      if (bundleId) session.state.removedApps.delete(bundleId);
       return {
         ...(bundleId ? { bundleId, launchTarget: bundleId } : {}),
         ...(named?.[1] ? { appName: named[1] } : {}),
@@ -223,13 +304,56 @@ class NomacRuntimeImplementation implements NomacRuntime {
     }
   }
 
+  /**
+   * Stops every phone this runtime started. An attached runtime started none: it only lets go of the
+   * phone it drove, which its owner ends.
+   */
   async shutdown(): Promise<void> {
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
-    if (sessions.length === 0) return;
+    if (this.attached || sessions.length === 0) return;
     await Promise.allSettled(
       sessions.map(async (session) => await this.client.stopPhone(session.phoneId)),
     );
+  }
+
+  /**
+   * Binds a lease to the phone another owner booked: one read of the phone, waiting while NoMac
+   * still prepares it. One lease holds it at a time; a release only lets go of it.
+   */
+  private async attach(
+    lease: DeviceLease,
+    attached: NomacAttachment,
+    context?: LeaseLifecycleContext,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (lease.leaseProvider !== this.provider || !isNomacLeaseBackend(lease.backend))
+      return undefined;
+    const existing = this.liveSession(lease.leaseId);
+    if (existing) return allocationResult(existing);
+    const holder = [...this.sessions.values()].find((s) => s.lease.leaseId !== lease.leaseId);
+    if (holder) {
+      throw new AppError('DEVICE_IN_USE', 'Another lease holds this attached NoMac phone.', {
+        leaseId: lease.leaseId,
+      });
+    }
+    context?.signal?.throwIfAborted();
+    const deadline = Math.min(attached.endsAt, context?.deadline ?? Number.POSITIVE_INFINITY);
+    const phone = await this.untilReady(
+      await this.client.readPhone(attached.phone.phoneId, context?.signal),
+      context,
+      deadline,
+    );
+    context?.signal?.throwIfAborted();
+    const kind = readNomacPhoneDevice(phone.device) ?? 'iphone';
+    const session: NomacSession = {
+      lease,
+      phoneId: phone.id,
+      phone: kind,
+      device: buildNomacDevice(lease, kind),
+      state: new NomacPhoneState(),
+    };
+    this.sessions.set(lease.leaseId, session);
+    return allocationResult(session);
   }
 
   private async allocate(
@@ -240,15 +364,18 @@ class NomacRuntimeImplementation implements NomacRuntime {
       return undefined;
     rejectRefusedProviderProfileFields(context?.flags, NOMAC_PROFILE_FIELDS);
     const existing = this.sessions.get(lease.leaseId);
-    if (existing) return { nomacPhoneId: existing.phoneId, device: existing.device };
+    if (existing) return allocationResult(existing);
     const phoneDevice = nomacPhoneDevice(context?.flags);
     // An allocation cancelled before its start is sent starts nothing, so there is nothing to stop.
     context?.signal?.throwIfAborted();
     let phoneId: string | undefined;
+    // The lease's own request key: an allocation retried after a lost answer reaches the same phone.
+    const requestKey = leaseRequestKey(lease.leaseId);
     try {
-      // The lease's own request key: an allocation retried after a lost answer reaches the same phone.
+      // Journaled before the start, so a daemon that dies mid-start finds the phone again by label.
+      context?.rental?.beforeCreate(requestKey);
       const started = await this.client.startPhone(
-        leaseRequestKey(lease.leaseId),
+        requestKey,
         {
           device: phoneDevice,
           label: leaseLabel(lease.leaseId),
@@ -257,21 +384,59 @@ class NomacRuntimeImplementation implements NomacRuntime {
         context?.signal,
       );
       phoneId = started.id;
+      context?.rental?.rented(started.id);
       const phone = await this.untilReady(started, context);
       context?.signal?.throwIfAborted();
       const session: NomacSession = {
         lease,
         phoneId: phone.id,
+        phone: phoneDevice,
         device: buildNomacDevice(lease, phoneDevice),
+        state: new NomacPhoneState(),
       };
       this.sessions.set(lease.leaseId, session);
-      return { nomacPhoneId: phone.id, device: session.device };
+      return allocationResult(session);
     } catch (error) {
       // No exit but success keeps a phone: the daemon drops a lease that failed to allocate without
       // asking the provider to release it, so whatever this allocation started stops here. A cancelled
       // allocation ends with the cancellation itself, whichever await the abort reached.
       const failure = context?.signal?.aborted ? context.signal.reason : error;
       throw await this.stopUnallocated(lease, phoneId, failure);
+    }
+  }
+
+  /**
+   * Ends a rental a previous daemon journaled: the phone it named, or the phones carrying the
+   * lease's label when it never learned the id. True only once NoMac confirmed each is stopping or
+   * gone. An attached runtime rents nothing, so it has nothing to end.
+   */
+  private async recoverRental(
+    lease: DeviceLease,
+    identity: ProviderRentalIdentity,
+    recordInstance: (instanceId: string) => void,
+  ): Promise<boolean> {
+    requireNomacLease(lease, 'recover');
+    if (this.attached) return true;
+    if (identity.instanceId) {
+      await this.stopIfLive(identity.instanceId);
+      return true;
+    }
+    const phones = await this.phonesLabelled(leaseLabel(lease.leaseId));
+    for (const phone of phones) {
+      if (!LIVE_STATES.has(phone.state)) continue;
+      recordInstance(phone.id);
+      await this.stopIfLive(phone.id);
+    }
+    return true;
+  }
+
+  /** A stop of a phone NoMac no longer has is a confirmed stop. */
+  private async stopIfLive(phoneId: string): Promise<void> {
+    try {
+      await this.client.stopPhone(phoneId);
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'DEVICE_NOT_FOUND') return;
+      throw error;
     }
   }
 
@@ -297,12 +462,12 @@ class NomacRuntimeImplementation implements NomacRuntime {
     const label = leaseLabel(lease.leaseId);
     try {
       if (phoneId) {
-        await this.client.stopPhone(phoneId);
+        await this.stopIfLive(phoneId);
         return error;
       }
       const phones = await this.phonesLabelled(label);
       for (const phone of phones) {
-        if (LIVE_STATES.has(phone.state)) await this.client.stopPhone(phone.id);
+        if (LIVE_STATES.has(phone.state)) await this.stopIfLive(phone.id);
       }
       return phones.length > 0
         ? error
@@ -326,25 +491,32 @@ class NomacRuntimeImplementation implements NomacRuntime {
   private async untilReady(
     phone: NomacPhone,
     context?: LeaseLifecycleContext,
+    deadline = Number.POSITIVE_INFINITY,
   ): Promise<NomacPhone> {
-    const by = Math.min(Date.now() + READY_WAIT_MS, context?.deadline ?? Number.POSITIVE_INFINITY);
+    const by = Math.min(
+      Date.now() + READY_WAIT_MS,
+      context?.deadline ?? Number.POSITIVE_INFINITY,
+      deadline,
+    );
     let current = phone;
     for (;;) {
       if (current.state === 'ready') return current;
-      if (
-        current.state === 'failed' ||
-        current.state === 'stopped' ||
-        current.state === 'stopping'
-      ) {
+      if (ENDED_STATES.has(current.state)) {
         throw new AppError(
           'COMMAND_FAILED',
-          `NoMac's phone did not start (${current.failure_code ?? current.state}).`,
+          this.attached
+            ? `The NoMac phone has ended (${current.failure_code ?? current.state}).`
+            : `NoMac's phone did not start (${current.failure_code ?? current.state}).`,
           {
             nomacPhoneId: current.id,
-            hint:
-              current.failure_code === 'capacity_unavailable'
-                ? 'Every NoMac phone was in use for 5 minutes; try again.'
-                : undefined,
+            ...(this.attached
+              ? {
+                  reason: CLOUD_ATTACHMENT_REASONS.sessionEnded.reason,
+                  hint: 'Run agent-device disconnect, then connect again for a new phone.',
+                }
+              : current.failure_code === 'capacity_unavailable'
+                ? { hint: 'Every NoMac phone was in use for 5 minutes; try again.' }
+                : {}),
           },
         );
       }
@@ -360,11 +532,19 @@ class NomacRuntimeImplementation implements NomacRuntime {
     }
   }
 
+  /**
+   * Ends the lease's phone, or throws so the daemon keeps the release pending and retries it. An
+   * attached phone is only let go of: its owner ends it.
+   */
   private async release(lease: DeviceLease): Promise<Record<string, unknown> | undefined> {
     const session = this.sessions.get(lease.leaseId);
-    if (session) {
+    if (this.attached) {
       this.sessions.delete(lease.leaseId);
-      await this.client.stopPhone(session.phoneId);
+      return session ? { nomacPhoneId: session.phoneId } : undefined;
+    }
+    if (session) {
+      await this.stopIfLive(session.phoneId);
+      this.sessions.delete(lease.leaseId);
       return { nomacPhoneId: session.phoneId };
     }
     // A lease this daemon lost track of (a restart): its phones carry the lease's label.
@@ -373,7 +553,7 @@ class NomacRuntimeImplementation implements NomacRuntime {
     const phones = (await this.client.phonesWithLabel(leaseLabel(lease.leaseId))).filter((p) =>
       LIVE_STATES.has(p.state),
     );
-    for (const phone of phones) await this.client.stopPhone(phone.id);
+    for (const phone of phones) await this.stopIfLive(phone.id);
     return phones.length
       ? { nomacPhoneId: phones[0]!.id, nomacPhoneCount: phones.length }
       : undefined;
@@ -394,10 +574,35 @@ class NomacRuntimeImplementation implements NomacRuntime {
     };
   }
 
+  /** A lease's phone while it may be driven: an attached one only until its booking ends. */
+  private liveSession(leaseId: string): NomacSession | undefined {
+    if (this.attached && Date.now() >= this.attached.endsAt) return undefined;
+    return this.sessions.get(leaseId);
+  }
+
   private sessionFor(device: DeviceInfo): NomacSession | undefined {
     const parsed = parseNomacDeviceId(device.id);
-    return parsed ? this.sessions.get(parsed.leaseId) : undefined;
+    return parsed ? this.liveSession(parsed.leaseId) : undefined;
   }
+}
+
+/** What the lease lifecycle reports: the phone, as NoMac names it, and the device it is. */
+function allocationResult(session: NomacSession): Record<string, unknown> {
+  return {
+    nomacPhoneId: session.phoneId,
+    providerSessionId: session.phoneId,
+    device: session.device,
+  };
+}
+
+/** Recovery and lifecycle calls arrive for one provider's lease; anything else is a routing bug. */
+function requireNomacLease(lease: DeviceLease, operation: 'recover' | 'release'): void {
+  if (lease.leaseProvider === NOMAC_PROVIDER && isNomacLeaseBackend(lease.backend)) return;
+  throw new AppError('UNSUPPORTED_OPERATION', `NoMac cannot ${operation} this lease.`, {
+    leaseId: lease.leaseId,
+    leaseProvider: lease.leaseProvider,
+    leaseBackend: lease.backend,
+  });
 }
 
 /** The allocation's error, naming the phone it may have left running. */
@@ -433,23 +638,6 @@ export function leaseLabel(leaseId: string): string {
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 32);
-
-/** A stable owner instance per account, without the key itself in it. */
-function resolveNomacRuntimeInstance(
-  options: Pick<NomacRuntimeOptions, 'apiKey' | 'baseUrl' | 'runtimeInstance'>,
-): string {
-  if (options.runtimeInstance !== undefined) {
-    const explicit = options.runtimeInstance.trim();
-    if (!explicit) throw new TypeError('NoMac runtimeInstance must be a non-empty string');
-    return explicit;
-  }
-  const principal = JSON.stringify({
-    provider: NOMAC_PROVIDER,
-    base: options.baseUrl ?? 'default',
-    apiKey: options.apiKey,
-  });
-  return `principal-${scryptSync(principal, 'agent-device:nomac-runtime-owner:v1', 32, { N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex')}`;
-}
 
 const execFileAsync = promisify(execFile);
 

@@ -1,6 +1,13 @@
 {
   "name": "@nomac/agent-device",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "agent-device": {
+    "apiVersion": 3,
+    "provider": "nomac"
+  },
   "type": "module",
   "description": "NoMac's cloud iPhone and iPad Simulators as an agent-device provider plugin.",
   "keywords": [
@@ -34,7 +41,8 @@
     "@agent-device/contracts": "workspace:*",
     "@agent-device/kernel": "workspace:*",
     "@agent-device/plugins": "workspace:*",
-    "agent-device": "workspace:*"
+    "agent-device": "workspace:*",
+    "@agent-device/build-config": "workspace:*"
   },
   "publishConfig": {
     "exports": {
@@ -50,10 +58,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NoMac-app/agent-device-plugin.git"
+    "url": "git+https://github.com/nomac-dot-app/agent-device-plugin.git"
   },
-  "homepage": "https://github.com/NoMac-app/agent-device-plugin#readme",
+  "homepage": "https://github.com/nomac-dot-app/agent-device-plugin#readme",
   "bugs": {
-    "url": "https://github.com/NoMac-app/agent-device-plugin/issues"
+    "url": "https://github.com/nomac-dot-app/agent-device-plugin/issues"
   }
 }
