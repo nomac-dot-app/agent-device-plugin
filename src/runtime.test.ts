@@ -3,7 +3,7 @@ import path from 'node:path';
 import { expect, test } from 'vitest';
 import type { DeviceLease } from '@agent-device/contracts/device';
 import { createRequestCanceledError } from '@agent-device/kernel/errors';
-import { fakeNomac } from './fake-nomac.fixtures.ts';
+import { fakeNomac, phoneToken } from './fake-nomac.fixtures.ts';
 import { createNomacRuntime, leaseLabel, leaseRequestKey } from './runtime.ts';
 import { mkdtempForTestSync } from './tmp-dir.fixtures.ts';
 
@@ -417,4 +417,188 @@ test('the rental principal is one per account and address, and never carries the
   expect(principal('nmk_secret')).not.toBe(principal('nmk_other'));
   expect(principal('nmk_secret')).not.toBe(principal('nmk_secret', 'https://staging.nomac.test'));
   expect(principal('nmk_secret')).not.toContain('nmk_secret');
+});
+
+test("an install answers the bundle id NoMac names, even when the app's own name has parentheses", async () => {
+  const nomac = fakeNomac({
+    toolAnswers: {
+      app_control: () => ({
+        text: 'Installed My App (Beta) (com.example.app) on iPhone 17 Pro (iOS 27.2). Next: app_control {action: "launch"}.',
+      }),
+    },
+  });
+  const runtime = runtimeWith(nomac);
+  await runtime.leaseLifecycle.allocate!(lease('lease-paren'));
+  const [device] = (await runtime.deviceInventoryProvider({
+    leaseProvider: 'nomac',
+    leaseId: 'lease-paren',
+  }))!;
+  const dir = mkdtempForTestSync('nomac-app-');
+  fs.mkdirSync(path.join(dir, 'Beta.app'));
+  fs.writeFileSync(path.join(dir, 'Beta.app', 'Info.plist'), '<plist/>');
+  // The caller's hint is a guess; NoMac's answer names what was installed.
+  expect(await runtime.installApp!(device!, 'com.example.guess', path.join(dir, 'Beta.app'))).toEqual({
+    bundleId: 'com.example.app',
+    launchTarget: 'com.example.app',
+    appName: 'My App (Beta)',
+  });
+});
+
+const phoneReads = (nomac: ReturnType<typeof fakeNomac>, phoneId: string) =>
+  nomac.seen.filter((r) => r.method === 'GET' && r.path === `/api/v1/simulator/sessions/${phoneId}`)
+    .length;
+
+test("a lease's beats ask NoMac about its phone at most once per interval, and a running phone ends nothing", async () => {
+  const nomac = fakeNomac();
+  const runtime = createNomacRuntime({
+    apiKey: 'nmk_test',
+    baseUrl: 'https://nomac.test',
+    clientVersion: '0.0.0-test',
+    fetch: nomac.fetch,
+    beatReadMs: 60_000,
+  }).runtime;
+  const { nomacPhoneId } = (await runtime.leaseLifecycle.allocate!(lease('lease-beat'))) as {
+    nomacPhoneId: string;
+  };
+  const before = phoneReads(nomac, nomacPhoneId);
+  for (let beat = 0; beat < 5; beat++)
+    expect(await runtime.leaseLifecycle.heartbeat!(lease('lease-beat'))).toBeUndefined();
+  expect(phoneReads(nomac, nomacPhoneId)).toBe(before + 1);
+  // Another provider's lease, or one this runtime does not hold, is not NoMac's to answer.
+  expect(
+    await runtime.leaseLifecycle.heartbeat!({ ...lease('lease-beat'), leaseProvider: 'limrun' }),
+  ).toBeUndefined();
+  expect(await runtime.leaseLifecycle.heartbeat!(lease('lease-other'))).toBeUndefined();
+  expect(phoneReads(nomac, nomacPhoneId)).toBe(before + 1);
+});
+
+test('a phone that ended outside the daemon ends its lease with the reason the daemon ends leases on', async () => {
+  let failReads = false;
+  const nomac = fakeNomac();
+  const runtime = createNomacRuntime({
+    apiKey: 'nmk_test',
+    baseUrl: 'https://nomac.test',
+    clientVersion: '0.0.0-test',
+    fetch: (async (input, init) =>
+      failReads && (init?.method ?? 'GET') === 'GET'
+        ? new Response('{}', { status: 500 })
+        : await nomac.fetch(input, init)) as typeof globalThis.fetch,
+    beatReadMs: 0,
+  }).runtime;
+  const { nomacPhoneId } = (await runtime.leaseLifecycle.allocate!(lease('lease-end'))) as {
+    nomacPhoneId: string;
+  };
+  const phone = nomac.phones.get(nomacPhoneId)!;
+  phone.state = 'stopped';
+  phone.failure_code = 'idle_timeout';
+  // A NoMac that cannot answer says nothing about the phone.
+  failReads = true;
+  expect(await runtime.leaseLifecycle.heartbeat!(lease('lease-end'))).toBeUndefined();
+  failReads = false;
+  await expect(runtime.leaseLifecycle.heartbeat!(lease('lease-end'))).rejects.toMatchObject({
+    code: 'COMMAND_FAILED',
+    message: 'The NoMac phone has ended (idle_timeout).',
+    details: { reason: 'provider-instance-ended', nomacPhoneId, failureCode: 'idle_timeout' },
+  });
+  // The lease's device is gone; its release stops nothing.
+  expect(
+    await runtime.deviceInventoryProvider({ leaseProvider: 'nomac', leaseId: 'lease-end' }),
+  ).toBeNull();
+  await runtime.leaseLifecycle.release!(lease('lease-end'));
+  expect(nomac.seen.some((r) => r.method === 'DELETE')).toBe(false);
+
+  // A phone NoMac no longer has at all has ended too.
+  const { nomacPhoneId: second } = (await runtime.leaseLifecycle.allocate!(
+    lease('lease-gone'),
+  )) as { nomacPhoneId: string };
+  nomac.phones.delete(second);
+  await expect(runtime.leaseLifecycle.heartbeat!(lease('lease-gone'))).rejects.toMatchObject({
+    message: 'The NoMac phone has ended (gone).',
+    details: { reason: 'provider-instance-ended', nomacPhoneId: second },
+  });
+});
+
+test("an attached phone's lease ends when its booking does, without a request after it", async () => {
+  const nomac = fakeNomac();
+  const started = await nomac.fetch('https://nomac.app/api/v1/simulator/sessions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer nmk_router' },
+    body: JSON.stringify({ label: 'router' }),
+  });
+  const phoneId = ((await started.json()) as { session: { id: string } }).session.id;
+  const endsAt = Date.now() + 60_000;
+  const runtime = createNomacRuntime({
+    attached: {
+      phone: { apiUrl: 'https://nomac.app', phoneId, token: phoneToken(phoneId, endsAt) },
+      endsAt,
+    },
+    clientVersion: '0.0.0-test',
+    fetch: nomac.fetch,
+    beatReadMs: 0,
+  }).runtime;
+  await runtime.leaseLifecycle.allocate!(lease('lease-att'));
+  expect(await runtime.leaseLifecycle.heartbeat!(lease('lease-att'))).toBeUndefined();
+  const sent = nomac.seen.length;
+  const now = Date.now;
+  Date.now = () => endsAt + 1;
+  try {
+    await expect(runtime.leaseLifecycle.heartbeat!(lease('lease-att'))).rejects.toMatchObject({
+      message: 'The NoMac phone has ended (its booking ended).',
+      details: { reason: 'provider-instance-ended', nomacPhoneId: phoneId },
+    });
+  } finally {
+    Date.now = now;
+  }
+  expect(nomac.seen.length).toBe(sent);
+});
+
+test('a shutdown stops the phones still starting, and refuses any allocation after it', async () => {
+  const nomac = fakeNomac({ readyAfter: 1_000 });
+  const runtime = createNomacRuntime({
+    apiKey: 'nmk_test',
+    baseUrl: 'https://nomac.test',
+    clientVersion: '0.0.0-test',
+    fetch: nomac.fetch,
+    readyPollMs: 5,
+  }).runtime;
+  const starting = runtime.leaseLifecycle.allocate!(lease('lease-s1'));
+  const settled = starting.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  while (!nomac.seen.some((r) => r.method === 'GET')) await new Promise((r) => setTimeout(r, 1));
+  await runtime.shutdown();
+  expect(await settled).toMatchObject({ code: 'SESSION_NOT_FOUND' });
+  expect(nomac.phones.size).toBe(1);
+  expect(liveStates(nomac)).toEqual([]);
+  const sent = nomac.seen.length;
+  await expect(runtime.leaseLifecycle.allocate!(lease('lease-s2'))).rejects.toMatchObject({
+    code: 'SESSION_NOT_FOUND',
+  });
+  expect(nomac.seen.length).toBe(sent);
+});
+
+test('a shutdown names every phone it could not stop', async () => {
+  const nomac = fakeNomac();
+  const runtime = createNomacRuntime({
+    apiKey: 'nmk_test',
+    baseUrl: 'https://nomac.test',
+    clientVersion: '0.0.0-test',
+    fetch: (async (input, init) =>
+      init?.method === 'DELETE'
+        ? new Response('{}', { status: 500 })
+        : await nomac.fetch(input, init)) as typeof globalThis.fetch,
+  }).runtime;
+  const one = (await runtime.leaseLifecycle.allocate!(lease('lease-n1'))) as { nomacPhoneId: string };
+  const two = (await runtime.leaseLifecycle.allocate!(lease('lease-n2'))) as { nomacPhoneId: string };
+  const error = await runtime.shutdown().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(error).toMatchObject({
+    code: 'COMMAND_FAILED',
+    message: expect.stringMatching(/^NoMac could not stop 2 phones this daemon started: /),
+    details: { nomacPhonesNotStopped: [one.nomacPhoneId, two.nomacPhoneId] },
+  });
+  expect((error as Error).cause).toBeInstanceOf(AggregateError);
 });

@@ -6,7 +6,7 @@ NoMac makes and maintains the plugin. For questions and bugs, open an [issue](ht
 
 ## Install
 
-You need agent-device 0.22.6 or later, Node 22.12 or later, and a NoMac account.
+It is built for and tested with agent-device 0.22.6, whose plugins use its plugin API 3. You also need Node 22.12 or later and a NoMac account.
 
 ```bash
 agent-device plugins add @nomac/agent-device
@@ -22,9 +22,9 @@ export AGENT_DEVICE_SESSION=my-agent
 agent-device connect nomac
 ```
 
-`connect` checks the key against NoMac without starting a phone. The phone starts on the first device command, such as `install` or `open`, and stops when you disconnect, or at NoMac's limits for it: 2 hours, 10 idle minutes or $5, whichever comes first.
+`connect` checks the key against NoMac without starting a phone. The phone starts on the first device command, such as `install` or `open`, and stops when you disconnect, or at NoMac's limits for it: 2 hours, 10 idle minutes or $5, whichever comes first. A phone NoMac ended ends its agent-device session at the lease's next heartbeat. When the daemon stops, it stops every phone it started, including any still starting, and names any it could not stop.
 
-The daemon reads `NOMAC_API_KEY` when it starts, so after you change it, run `agent-device daemon stop`. `NOMAC_API_URL` points the plugin at another NoMac address than `https://nomac.app`. Without a key, the plugin stays inactive and `connect nomac` says which variable to set.
+The daemon reads `NOMAC_API_KEY` when it starts, so after you change it, run `agent-device daemon stop`. `NOMAC_API_URL` points the plugin at another NoMac address than `https://nomac.app`: an https address, or plain http only to this machine, for testing. Without a key, the plugin stays inactive and `connect nomac` says which variable to set.
 
 Pick the phone with `--device`:
 
@@ -39,13 +39,13 @@ Pick the phone with `--device`:
 
 ## Connect through DeviceRouter
 
-DeviceRouter books the phone with NoMac and hands agent-device a token for that one phone:
+DeviceRouter is Callstack's broker for cloud devices. NoMac is not one of its vendors yet; once it is, DeviceRouter books the phone with NoMac and hands agent-device a token for that one phone:
 
 ```bash
 agent-device connect cloud --platform ios --vendor nomac
 ```
 
-You need no NoMac key on your machine for this. The plugin takes everything from the booking: it talks only to `https://nomac.app`, sends only that phone's token, never starts or stops a phone, and stops sending when the booking ends. `disconnect` lets go of the phone, and DeviceRouter ends it.
+You need no NoMac key on your machine for this. The plugin takes everything from the booking: it sends that phone's token only to `https://nomac.app`, never starts or stops a phone, and stops sending when the booking ends. `install` uploads the app to the storage link NoMac answers with, which carries no token. `disconnect` lets go of the phone, and DeviceRouter ends it.
 
 ## Install and run an app
 
@@ -105,4 +105,4 @@ It clones that release, runs the unit tests and the type check, builds, and runs
 
 ## License
 
-MIT. The published package bundles parts of agent-device, which is MIT-licensed by Callstack; both notices are in [LICENSE](LICENSE).
+MIT. The published package bundles parts of agent-device (MIT, Callstack) and pngjs (MIT); their notices are in [LICENSE](LICENSE).

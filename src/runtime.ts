@@ -63,6 +63,8 @@ export type NomacRuntimeOptions = Readonly<{
   readyPollMs?: number;
   /** How long a lost start waits before its phone is looked up by label a second time (2 s). */
   labelRetryMs?: number;
+  /** How often a lease's beat asks NoMac whether its phone still runs (10 s). */
+  beatReadMs?: number;
   /** The host's environment, for the tar that packs an app to install (its PATH and locale). */
   env?: Readonly<Record<string, string | undefined>>;
 }>;
@@ -104,6 +106,8 @@ export type NomacRuntimeRegistration = Readonly<{
 const READY_WAIT_MS = 6 * 60_000;
 const READY_POLL_MS = 1_000;
 const LABEL_RETRY_MS = 2_000;
+// The client beats as often as every second during an upload: NoMac is asked about a phone at most this often.
+const BEAT_READ_MS = 10_000;
 const LIVE_STATES = new Set(['queued', 'provisioning', 'ready']);
 const ENDED_STATES = new Set(['failed', 'stopped', 'stopping']);
 
@@ -147,7 +151,15 @@ class NomacRuntimeImplementation implements NomacRuntime {
   private readonly sessions = new Map<string, NomacSession>();
   private readonly readyPollMs: number;
   private readonly labelRetryMs: number;
+  private readonly beatReadMs: number;
   private readonly attached: NomacAttachment | undefined;
+  /** When a beat last asked NoMac about each lease's phone (epoch ms). */
+  private readonly beatReadAt = new Map<string, number>();
+  /** Allocations still starting their phone: a shutdown waits for each, which stops what it started. */
+  private readonly allocations = new Set<Promise<unknown>>();
+  /** Aborted by shutdown, so a phone still starting stops waiting and is stopped by its allocation. */
+  private readonly closing = new AbortController();
+  private shutDown = false;
 
   readonly leaseLifecycle: LeaseLifecycleProvider = {
     allocate: async (lease, context) =>
@@ -156,6 +168,7 @@ class NomacRuntimeImplementation implements NomacRuntime {
         : await this.allocate(lease, context),
     recoverRental: async (lease, identity, recordInstance) =>
       await this.recoverRental(lease, identity, recordInstance),
+    heartbeat: async (lease, context) => await this.heartbeat(lease, context),
     release: async (lease) => {
       if (lease.leaseProvider !== this.provider) return undefined;
       try {
@@ -184,6 +197,7 @@ class NomacRuntimeImplementation implements NomacRuntime {
     this.attached = options.attached;
     this.readyPollMs = options.readyPollMs ?? READY_POLL_MS;
     this.labelRetryMs = options.labelRetryMs ?? LABEL_RETRY_MS;
+    this.beatReadMs = options.beatReadMs ?? BEAT_READ_MS;
     if (options.attached) {
       const { phone, endsAt } = options.attached;
       this.client = new NomacClient({
@@ -291,8 +305,9 @@ class NomacRuntimeImplementation implements NomacRuntime {
           `NoMac's phone could not install the app: ${installed.text.split('\n')[0]}`,
         );
       }
-      // "Installed Demo (dev.simtap.demo) on iPhone 17 Pro (iOS 27.0)."
-      const named = /Installed (.+?) \(([A-Za-z0-9.-]+)\)/.exec(installed.text);
+      // "Installed Demo (dev.simtap.demo) on iPhone 17 Pro (iOS 27.2).": an app's name may hold parentheses of
+      // its own, so the bundle id is the last parenthesis before " on ".
+      const named = /Installed (.+) \(([A-Za-z0-9.-]+)\) on /.exec(installed.text);
       const bundleId = named?.[2] ?? options?.appIdentifierHint;
       if (bundleId) session.state.removedApps.delete(bundleId);
       return {
@@ -305,16 +320,93 @@ class NomacRuntimeImplementation implements NomacRuntime {
   }
 
   /**
-   * Stops every phone this runtime started. An attached runtime started none: it only lets go of the
-   * phone it drove, which its owner ends.
+   * Stops every phone this runtime started, those still starting too, and refuses any later allocation. A
+   * phone that could not be stopped is billed until its idle timeout, so each one is named in the error. An
+   * attached runtime started none: it only lets go of the phone it drove, which its owner ends.
    */
   async shutdown(): Promise<void> {
+    this.shutDown = true;
+    // A phone still starting stops waiting; its allocation then stops it, or names it if it cannot.
+    this.closing.abort();
+    const starting = await Promise.allSettled(this.allocations);
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
-    if (this.attached || sessions.length === 0) return;
-    await Promise.allSettled(
-      sessions.map(async (session) => await this.client.stopPhone(session.phoneId)),
+    this.beatReadAt.clear();
+    if (this.attached) return;
+    const stops = await Promise.allSettled(
+      sessions.map(async (session) => await this.stopIfLive(session.phoneId)),
     );
+    const left: string[] = [];
+    const causes: unknown[] = [];
+    stops.forEach((stop, i) => {
+      if (stop.status === 'rejected') {
+        left.push(sessions[i]!.phoneId);
+        causes.push(stop.reason);
+      }
+    });
+    for (const allocation of starting) {
+      if (allocation.status !== 'rejected' || !(allocation.reason instanceof AppError)) continue;
+      const phone = allocation.reason.details?.nomacPhoneNotStopped;
+      if (typeof phone !== 'string') continue;
+      left.push(phone);
+      causes.push(allocation.reason);
+    }
+    if (left.length === 0) return;
+    throw new AppError(
+      'COMMAND_FAILED',
+      `NoMac could not stop ${left.length === 1 ? 'a phone' : `${String(left.length)} phones`} this daemon started: ${left.join(', ')}.`,
+      {
+        nomacPhonesNotStopped: left,
+        hint: 'Each stops by itself after its idle timeout; to stop one now, stop it on nomac.app.',
+      },
+      new AggregateError(causes, 'NoMac phones not stopped'),
+    );
+  }
+
+  /**
+   * A lease's beat: a phone that ended outside the daemon (its time limit, idle timeout or spend cap, the
+   * account's credit, a stop on nomac.app, an attached phone's owner) ends its lease, with the reason the
+   * daemon ends a lease on. NoMac is asked at most every beatReadMs per lease, and a read that fails
+   * (the network, a busy NoMac) says nothing, so only NoMac's own answer ends a lease.
+   */
+  private async heartbeat(
+    lease: DeviceLease,
+    context?: LeaseLifecycleContext,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (lease.leaseProvider !== this.provider) return undefined;
+    const session = this.sessions.get(lease.leaseId);
+    if (!session) return undefined;
+    const now = Date.now();
+    let phone: NomacPhone | undefined;
+    if (!this.attached || now < this.attached.endsAt) {
+      if (now < (this.beatReadAt.get(lease.leaseId) ?? 0) + this.beatReadMs) return undefined;
+      this.beatReadAt.set(lease.leaseId, now);
+      try {
+        phone = await this.client.readPhone(session.phoneId, context?.signal);
+      } catch (error) {
+        // A phone NoMac no longer has has ended; any other failure says nothing.
+        if (!(error instanceof AppError && error.code === 'DEVICE_NOT_FOUND')) return undefined;
+      }
+      if (phone && !ENDED_STATES.has(phone.state)) return undefined;
+    }
+    // A release that ran during the read already took the lease.
+    if (this.sessions.get(lease.leaseId) !== session) return undefined;
+    this.sessions.delete(lease.leaseId);
+    this.beatReadAt.delete(lease.leaseId);
+    const why = phone
+      ? (phone.failure_code ?? phone.state)
+      : this.attached && now >= this.attached.endsAt
+        ? 'its booking ended'
+        : 'gone';
+    const { LEASE_REASONS } = await import('@agent-device/contracts/lease-scope');
+    throw new AppError('COMMAND_FAILED', `The NoMac phone has ended (${why}).`, {
+      reason: LEASE_REASONS.instanceEnded.reason,
+      nomacPhoneId: session.phoneId,
+      ...(phone?.failure_code ? { failureCode: phone.failure_code } : {}),
+      hint: this.attached
+        ? 'Run agent-device disconnect, then connect again for a new phone.'
+        : 'A new lease starts a new phone.',
+    });
   }
 
   /**
@@ -330,6 +422,7 @@ class NomacRuntimeImplementation implements NomacRuntime {
       return undefined;
     const existing = this.liveSession(lease.leaseId);
     if (existing) return allocationResult(existing);
+    if (this.shutDown) throw runtimeShutDown(lease);
     const holder = [...this.sessions.values()].find((s) => s.lease.leaseId !== lease.leaseId);
     if (holder) {
       throw new AppError('DEVICE_IN_USE', 'Another lease holds this attached NoMac phone.', {
@@ -365,15 +458,35 @@ class NomacRuntimeImplementation implements NomacRuntime {
     rejectRefusedProviderProfileFields(context?.flags, NOMAC_PROFILE_FIELDS);
     const existing = this.sessions.get(lease.leaseId);
     if (existing) return allocationResult(existing);
-    const phoneDevice = nomacPhoneDevice(context?.flags);
+    if (this.shutDown) throw runtimeShutDown(lease);
+    // Counted before anything is awaited, so a shutdown from here on waits for it and its cleanup.
+    const allocation = this.startLease(lease, context);
+    this.allocations.add(allocation);
+    try {
+      return await allocation;
+    } finally {
+      this.allocations.delete(allocation);
+    }
+  }
+
+  private async startLease(
+    lease: DeviceLease,
+    leaseContext?: LeaseLifecycleContext,
+  ): Promise<Record<string, unknown>> {
+    // The request's own cancellation, or the runtime's shutdown, whichever comes first.
+    const signal = leaseContext?.signal
+      ? AbortSignal.any([leaseContext.signal, this.closing.signal])
+      : this.closing.signal;
+    const context: LeaseLifecycleContext = { ...leaseContext, signal };
+    const phoneDevice = nomacPhoneDevice(context.flags);
     // An allocation cancelled before its start is sent starts nothing, so there is nothing to stop.
-    context?.signal?.throwIfAborted();
+    context.signal?.throwIfAborted();
     let phoneId: string | undefined;
     // The lease's own request key: an allocation retried after a lost answer reaches the same phone.
     const requestKey = leaseRequestKey(lease.leaseId);
     try {
       // Journaled before the start, so a daemon that dies mid-start finds the phone again by label.
-      context?.rental?.beforeCreate(requestKey);
+      context.rental?.beforeCreate(requestKey);
       const started = await this.client.startPhone(
         requestKey,
         {
@@ -381,12 +494,12 @@ class NomacRuntimeImplementation implements NomacRuntime {
           label: leaseLabel(lease.leaseId),
           ...(this.phoneLimits() ? { limits: this.phoneLimits() } : {}),
         },
-        context?.signal,
+        context.signal,
       );
       phoneId = started.id;
-      context?.rental?.rented(started.id);
+      context.rental?.rented(started.id);
       const phone = await this.untilReady(started, context);
-      context?.signal?.throwIfAborted();
+      context.signal?.throwIfAborted();
       const session: NomacSession = {
         lease,
         phoneId: phone.id,
@@ -399,9 +512,14 @@ class NomacRuntimeImplementation implements NomacRuntime {
     } catch (error) {
       // No exit but success keeps a phone: the daemon drops a lease that failed to allocate without
       // asking the provider to release it, so whatever this allocation started stops here. A cancelled
-      // allocation ends with the cancellation itself, whichever await the abort reached.
-      const failure = context?.signal?.aborted ? context.signal.reason : error;
-      throw await this.stopUnallocated(lease, phoneId, failure);
+      // allocation ends with the cancellation itself, whichever await the abort reached; one the
+      // shutdown ended, with the shutdown.
+      const failure = leaseContext?.signal?.aborted
+        ? leaseContext.signal.reason
+        : this.closing.signal.aborted
+          ? runtimeShutDown(lease)
+          : error;
+      throw await this.stopUnallocated(lease, phoneId, failure, error);
     }
   }
 
@@ -451,13 +569,15 @@ class NomacRuntimeImplementation implements NomacRuntime {
     lease: DeviceLease,
     phoneId: string | undefined,
     error: unknown,
+    cause: unknown = error,
   ): Promise<unknown> {
-    // A 4xx refused the start; after a 5xx the phone may still have been made, so it is looked up.
+    // A 4xx refused the start; after a 5xx the phone may still have been made, so it is looked up. The
+    // cause is what the start itself met, even when a cancellation or a shutdown names the failure.
     const refusedStart =
       phoneId === undefined &&
-      error instanceof AppError &&
-      typeof error.details?.status === 'number' &&
-      error.details.status < 500;
+      cause instanceof AppError &&
+      typeof cause.details?.status === 'number' &&
+      cause.details.status < 500;
     if (refusedStart) return error;
     const label = leaseLabel(lease.leaseId);
     try {
@@ -538,6 +658,7 @@ class NomacRuntimeImplementation implements NomacRuntime {
    */
   private async release(lease: DeviceLease): Promise<Record<string, unknown> | undefined> {
     const session = this.sessions.get(lease.leaseId);
+    this.beatReadAt.delete(lease.leaseId);
     if (this.attached) {
       this.sessions.delete(lease.leaseId);
       return session ? { nomacPhoneId: session.phoneId } : undefined;
@@ -603,6 +724,15 @@ function requireNomacLease(lease: DeviceLease, operation: 'recover' | 'release')
     leaseProvider: lease.leaseProvider,
     leaseBackend: lease.backend,
   });
+}
+
+/** A lease asked of a runtime that is shutting down, or one the shutdown ended while its phone started. */
+function runtimeShutDown(lease: DeviceLease): AppError {
+  return new AppError(
+    'SESSION_NOT_FOUND',
+    `Cannot allocate NoMac lease '${lease.leaseId}': this runtime is shut down.`,
+    { hint: 'Start the daemon again to allocate a NoMac phone.' },
+  );
 }
 
 /** The allocation's error, naming the phone it may have left running. */

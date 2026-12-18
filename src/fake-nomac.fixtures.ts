@@ -193,7 +193,9 @@ export function fakeNomac(
         tinyPng(options.screen?.width ?? 402, options.screen?.height ?? 874).toString('base64'),
       );
     if (tool === 'app_control' && body.action === 'install')
-      return answer('Installed Demo (dev.simtap.demo).');
+      return answer(
+        'Installed Demo (dev.simtap.demo) on iPhone 17 Pro (iOS 27.2). Next: app_control {action: "launch"}.',
+      );
     return answer(`${tool} done`);
   };
   /** One phone's routes: itself (read, stop), its sync and its tools. */

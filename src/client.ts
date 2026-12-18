@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isLoopbackHostname } from '@agent-device/contracts/loopback-host';
 import { AppError, CLOUD_ATTACHMENT_REASONS } from '@agent-device/kernel/errors';
-import { NOMAC_DEFAULT_BASE_URL } from './variables.ts';
+import { NOMAC_BASE_URL_VARIABLE, NOMAC_DEFAULT_BASE_URL } from './variables.ts';
 
 /** NoMac's REST API for NoMac Simulator phones (https://nomac.app/docs/simulator). */
 export { NOMAC_DEFAULT_BASE_URL };
@@ -64,6 +65,8 @@ const nomacRequestKey = (prefix: string) => `agent-device-${prefix}-${randomUUID
 export class NomacClient {
   private readonly auth: string;
   private readonly base: string;
+  /** An address that is not https (or plain http to this machine): every request refuses. */
+  private readonly baseRefused: boolean;
   private readonly userAgent: string;
   private readonly send: typeof fetch;
   private readonly budgets: NomacBudgets;
@@ -78,7 +81,8 @@ export class NomacClient {
       : options.apiKey
         ? `Bearer ${options.apiKey}`
         : '';
-    this.base = (options.baseUrl ?? NOMAC_DEFAULT_BASE_URL).replace(/\/+$/, '');
+    this.base = (options.baseUrl ?? NOMAC_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+    this.baseRefused = !isSecureBase(this.base);
     // agent-device-cli/<version>, as every provider attributes agent-device's traffic.
     this.userAgent = `agent-device-cli/${options.clientVersion}`;
     this.send = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -94,6 +98,16 @@ export class NomacClient {
     options: RequestOptions = {},
   ): Promise<T> {
     this.assertTokenCurrent();
+    if (this.baseRefused) {
+      throw new AppError(
+        'INVALID_ARGS',
+        `${NOMAC_BASE_URL_VARIABLE} must be an https address; plain http reaches only this machine.`,
+        {
+          variables: [NOMAC_BASE_URL_VARIABLE],
+          hint: `Leave ${NOMAC_BASE_URL_VARIABLE} unset for https://nomac.app, then restart the daemon: agent-device daemon stop`,
+        },
+      );
+    }
     if (!this.auth) {
       throw new AppError(
         'UNAUTHORIZED',
@@ -478,4 +492,14 @@ function retryAfter(response: Response): number | undefined {
 
 function anySignal(...signals: (AbortSignal | undefined)[]): AbortSignal {
   return AbortSignal.any(signals.filter((s): s is AbortSignal => s !== undefined));
+}
+
+/**
+ * Every request carries the account's key or the phone's token, so it goes over TLS. Plain http is only for a
+ * NoMac running on this machine (local testing), and an address never carries a user name or password.
+ */
+function isSecureBase(value: string): boolean {
+  const url = URL.parse(value);
+  if (!url || url.username || url.password) return false;
+  return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHostname(url.hostname));
 }

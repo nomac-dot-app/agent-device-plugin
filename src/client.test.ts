@@ -176,3 +176,43 @@ test('a phone is found by its label, read and stopped, the label sent encoded', 
     'DELETE /api/v1/simulator/sessions/ses_1',
   ]);
 });
+
+test('NoMac is reached over https; plain http only on this machine, and never with a password', async () => {
+  const reached = async (baseUrl: string) => {
+    let sent = 0;
+    const answer = new NomacClient({
+      apiKey: 'nmk_test',
+      baseUrl,
+      clientVersion: '0.0.0-test',
+      fetch: (async () => {
+        sent++;
+        return Response.json({ sessions: [] });
+      }) as typeof globalThis.fetch,
+    })
+      .request('GET', '/api/v1/simulator/sessions')
+      .then(
+        () => 'sent',
+        (error: unknown) => error,
+      );
+    return { answer: await answer, sent };
+  };
+  expect(await reached('https://staging.nomac.test/')).toEqual({ answer: 'sent', sent: 1 });
+  expect(await reached('http://127.0.0.1:3000')).toEqual({ answer: 'sent', sent: 1 });
+  expect(await reached('http://localhost:3000')).toEqual({ answer: 'sent', sent: 1 });
+  expect(await reached('http://[::1]:3000')).toEqual({ answer: 'sent', sent: 1 });
+  for (const refused of [
+    'http://nomac.app',
+    'http://192.168.1.20:3000',
+    'https://user:secret@nomac.app',
+    'ftp://nomac.app',
+    'nomac.app',
+  ]) {
+    const { answer, sent } = await reached(refused);
+    expect(sent).toBe(0);
+    expect(answer).toMatchObject({
+      code: 'INVALID_ARGS',
+      message: expect.stringMatching(/^NOMAC_API_URL must be an https address/),
+      details: { variables: ['NOMAC_API_URL'] },
+    });
+  }
+});
